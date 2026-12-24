@@ -1,0 +1,123 @@
+name: Deploy Proto-UI main to pui.cyjin.dev
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: pui-main-deploy
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DEPLOY_HOST: ${{ secrets.PUI_DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.PUI_DEPLOY_USER }}
+      UPSTREAM_REPO: Proto-UI/Proto-UI
+    steps:
+      - name: Configure SSH for the OVH deploy receiver
+        env:
+          DEPLOY_KEY: ${{ secrets.PUI_DEPLOY_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.PUI_DEPLOY_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_HOST_KEY" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Check out this automation repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: self
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Resolve upstream main and the currently deployed commit
+        id: state
+        run: |
+          set -euo pipefail
+          TARGET=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" refs/heads/main | awk '{print $1}')
+          case "$TARGET" in [0-9a-f]*) ;; *) echo "invalid target sha" >&2; exit 1 ;; esac
+          [[ ${#TARGET} -eq 40 ]] || { echo "invalid target sha length" >&2; exit 1; }
+          DEPLOYED=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" status 2>/dev/null | tr -d '[:space:]' || true)
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "deployed=$DEPLOYED" >> "$GITHUB_OUTPUT"
+          if [[ "$DEPLOYED" == "$TARGET" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already serving Proto-UI main $TARGET"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Proto-UI main $TARGET differs from deployed ${DEPLOYED:-none}"
+          fi
+
+      - name: Check out the exact upstream main commit
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.state.outputs.target }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+
+      - name: Build the documentation site
+        if: steps.state.outputs.changed == 'true'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@10.32.1 --activate
+          pnpm install --frozen-lockfile
+          pnpm --filter apps-www build
+          test -s apps/www/dist/index.html
+          test -s apps/www/dist/404.html
+          test -s apps/www/dist/zh-cn/index.html
+          test -s apps/www/dist/llms.txt
+
+      - name: Deploy atomically to pui.cyjin.dev
+        if: steps.state.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          TARGET="${{ steps.state.outputs.target }}"
+          tar -czf - -C source/apps/www/dist . | \
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" "$TARGET"
+
+      - name: Verify the deployed commit and origin responses
+        if: steps.state.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          TARGET="${{ steps.state.outputs.target }}"
+          DEPLOYED=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" status | tr -d '[:space:]')
+          [[ "$DEPLOYED" == "$TARGET" ]] || { echo "deployed marker mismatch: $DEPLOYED"; exit 1; }
+          curl -fsSI --resolve pui.cyjin.dev:443:${DEPLOY_HOST} https://pui.cyjin.dev/ | head -n 1
+          curl -fsSI --resolve pui.cyjin.dev:443:${DEPLOY_HOST} https://pui.cyjin.dev/zh-cn/ | head -n 1
+          echo "Verified $TARGET"
+
+      - name: Keep the scheduled workflow active
+        if: success()
+        run: |
+          set -euo pipefail
+          last=$(git -C self log -1 --format=%ct)
+          now=$(date +%s)
+          if (( now - last > 45 * 86400 )); then
+            git -C self config user.name "github-actions[bot]"
+            git -C self config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            date -u +%FT%TZ > self/.heartbeat
+            git -C self add .heartbeat
+            git -C self commit -m "chore: heartbeat to keep the scheduled deploy workflow active"
+            git -C self push origin HEAD:refs/heads/main
+          fi
